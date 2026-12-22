@@ -1,0 +1,146 @@
+## MiniAkku 3.4 for AWTRIX NG
+
+Zeigt Akkustand, Reichweite und Ladestatus deines elektrifizierten MINI auf einer 32×8-Matrix. Die Daten kommen direkt aus BMW CarData, ohne Home Assistant und ohne eigenen Server.
+
+### Aufbau der Anzeige
+
+- links: das Icon `mini`
+- rechts: der aktuelle Wert
+- unterste Zeile: Akkubalken
+
+Die Farbe von Wert und Balken richtet sich nach dem Akkustand:
+
+- Grün: über 50 %
+- Orange: 20 bis 50 %
+- Rot: unter 20 %
+
+### Funktionen
+
+- Akkustand in Prozent
+- Restreichweite in Kilometern
+- Ladestatus: `AUS`, `START`, `LADEN`, `PAUSE`, `FERTIG`, `FEHLER`
+- prognostizierte Reichweite beim Laden, z. B. `>260`
+- Wechsel der Werte alle 3 Sekunden
+- Benachrichtigung mit Ton bei niedrigem Akku
+- letzter Akkustand und letzte Reichweite bleiben nach einem Neustart erhalten
+
+### Bedienung
+
+Die mittlere Taste schaltet zum nächsten Wert.
+
+### Einstellungen
+
+Alle Einstellungen findest du beim Zahnrad der App:
+
+- Client ID, Refresh Token, VIN, Container ID
+- Abfrage-Intervall: 30 bis 240 Minuten
+- Warnschwelle für niedrigen Akku (0 = aus)
+- Akkustand, Reichweite, Ladestatus und Prognose einzeln ein- und ausschaltbar
+
+### Voraussetzungen
+
+- Ulanzi TC001 mit AWTRIX NG
+- Elektro- oder Plug-in-Hybrid-MINI mit aktivem ConnectedDrive-Vertrag, du bist Hauptnutzer
+- Im Auto unter Datenschutz → MINI Berechtigungen ist „MINI App und Portal“ aktiviert (benötigt „Standort“). Nur dann schickt das Auto die Daten an das MINI-Portal.
+- Computer mit Python 3 (nur für die Einrichtung)
+
+### Installation
+
+Prüfe zuerst im Auto, ob unter Datenschutz „MINI App und Portal“ eingeschaltet ist (siehe Voraussetzungen).
+
+1. **Client ID anlegen:** Im MINI-Portal unter „MINI CarData“ eine Client ID erzeugen und dafür die **CarData API** abonnieren.
+2. **Anmelden:** Den Code unten als `mini_setup.py` speichern und im Terminal `python3 mini_setup.py` starten. Client ID eingeben, den angezeigten Link öffnen, mit der MINI ID bestätigen, dann Enter drücken.
+3. **CarData Streaming einrichten:** Im MINI-Portal unter „MINI CarData“ bei CarData Streaming die Datenauswahl öffnen und diese 4 Attribute aktivieren:
+   - `vehicle.drivetrain.batteryManagement.header` (Akkustand in %)
+   - `vehicle.drivetrain.electricEngine.kombiRemainingElectricRange` (Restreichweite in km)
+   - `vehicle.drivetrain.electricEngine.charging.status` (Ladestatus)
+   - `vehicle.drivetrain.electricEngine.remainingElectricRange` (prognostizierte Reichweite beim Laden)
+4. **App installieren:** Auf dieser Seite „Send to AWTRIX“ wählen (oder die Datei herunterladen und unter „Scripts“ importieren). Für das Icon `mini` muss die Uhr mit deinem AWTRIX-Hub-Konto verbunden sein.
+5. **Einstellungen:** Beim Zahnrad der App Client ID, Refresh Token, VIN und Container ID aus dem Setup eintragen und speichern.
+
+### Aktualisierung der Daten
+
+BMW erlaubt höchstens 50 Abfragen pro Tag. Die App fragt deshalb höchstens alle 30 Minuten ab, die Werte sind nicht live.
+
+### Datenschutz und Sicherheit
+
+- Die App verbindet sich nur mit den Servern von BMW.
+- Der Token liegt im Klartext auf der Uhr. Richte ein Web-Login ein.
+- Die TC001 prüft bei HTTPS das Zertifikat nicht. Nutze die App nur in einem Netz, dem du vertraust.
+- Teile nie deine Tokens oder deine VIN.
+
+### Fehlerbehebung
+
+#### Die Anzeige zeigt nur `...`
+
+Es wurden noch keine Daten empfangen. Prüfe WLAN, die vier Zugangswerte in den Einstellungen und das Log.
+
+#### Roter Punkt oben rechts
+
+Die letzte Abfrage ist fehlgeschlagen. Die alten Werte bleiben stehen. War die Uhr länger als zwei Wochen aus, führe `mini_setup.py` erneut aus und trage den neuen Refresh Token ein. Beim Container-Limit lösche alte Container.
+
+#### Das Icon fehlt
+
+Verbinde die Uhr mit deinem AWTRIX-Hub-Konto und installiere das Icon `mini` nach.
+
+#### `ERR:` in der Anzeige
+
+Die Fehlermeldung steht neben dem Skript in der Weboberfläche und im Log.
+
+### Credits
+
+- App: Dmitry Korotkiy, [www.dk-ai.de](https://www.dk-ai.de)
+- Fahrzeugdaten: BMW CarData
+- Firmware und Scripting: Blueforcer / AWTRIX NG
+
+Privates Projekt, nicht mit BMW oder MINI verbunden und nicht von ihnen unterstützt. Nutzung auf eigene Verantwortung.
+
+### mini_setup.py
+```python
+#!/usr/bin/env python3
+"""Einmalige Anmeldung bei BMW CarData. Aufruf: python3 mini_setup.py"""
+import base64, hashlib, json, secrets, urllib.error, urllib.parse, urllib.request
+
+AUTH = "https://customer.bmwgroup.com/gcdm/oauth"
+API = "https://api-cardata.bmwgroup.com/customers"
+KEYS = ["vehicle.drivetrain.batteryManagement.header",
+        "vehicle.drivetrain.electricEngine.charging.level",
+        "vehicle.drivetrain.electricEngine.charging.status",
+        "vehicle.drivetrain.electricEngine.kombiRemainingElectricRange",
+        "vehicle.drivetrain.electricEngine.remainingElectricRange"]
+
+def call(url, data=None, headers={}):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers)) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"Fehler {e.code}: {e.read().decode()}")
+
+def form(path, **f):
+    return call(AUTH + path, urllib.parse.urlencode(f).encode(),
+                {"Content-Type": "application/x-www-form-urlencoded"})
+
+cid = input("Client ID: ").strip()
+verifier = secrets.token_urlsafe(48)
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+dc = form("/device/code", client_id=cid, response_type="device_code",
+          scope="authenticate_user openid cardata:api:read",
+          code_challenge=challenge, code_challenge_method="S256")
+print("\nIm Browser öffnen:", dc.get("verification_uri_complete") or dc["verification_uri"])
+print("Code:", dc["user_code"])
+input("Mit MINI ID anmelden, bestätigen, dann Enter drücken ...")
+tok = form("/token", client_id=cid, device_code=dc["device_code"], code_verifier=verifier,
+           grant_type="urn:ietf:params:oauth:grant-type:device_code")
+
+head = {"Authorization": "Bearer " + tok["access_token"], "x-version": "v1",
+        "Content-Type": "application/json", "Accept": "application/json"}
+cont = call(API + "/containers", json.dumps(
+    {"name": "awtrix", "purpose": "awtrix", "technicalDescriptors": KEYS}).encode(), head)
+cars = call(API + "/vehicles/mappings", headers=head)
+
+print("\n--- In die App-Einstellungen der Uhr eintragen ---")
+print("Client ID:    ", cid)
+print("Refresh Token:", tok["refresh_token"])
+print("Container ID: ", cont["containerId"])
+print("VIN / Fahrzeuge:", json.dumps(cars))
+```

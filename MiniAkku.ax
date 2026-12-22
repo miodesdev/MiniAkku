@@ -1,0 +1,162 @@
+# @name    MiniAkku
+# @desc    MINI Ladestand und Reichweite direkt aus BMW CarData
+# @author  Dmitry Korotkiy (www.dk-ai.de)
+# @version 3.4
+# @icons   mini
+# @config  cid     text   "Client ID" maxlen=64
+# @config  rtoken  text   "Refresh Token (aus Setup)" maxlen=1024
+# @config  vin     text   "VIN" maxlen=17
+# @config  cont    text   "Container ID" maxlen=32
+# @config  every   number "Abfrage" default=30 min=30 max=240 unit=min
+# @config  low     number "Warnung unter (0 = aus)" default=20 min=0 max=90 unit=%
+# @config  show_soc  bool "Akkustand anzeigen" default=true
+# @config  show_km   bool "Reichweite anzeigen" default=true
+# @config  show_stat bool "Ladestatus anzeigen" default=true
+# @config  show_pred bool "Prognose beim Laden anzeigen" default=true
+
+import json
+import string
+
+class MiniAkku
+  var soc, km, pred, state, chg, err, busy, ticks, view, warned, lsoc, lkm
+
+  def init()
+    # neuer Token aus den Einstellungen ersetzt den gespeicherten
+    var seed = store.get("rtoken")
+    if seed != store.get("seed")
+      store.set("seed", seed)
+      store.set("rt", seed)
+    end
+    self.soc = store.get("soc")
+    self.km = store.get("km")
+    self.pred = nil
+    self.state = nil
+    self.chg = false
+    self.err = false
+    self.busy = false
+    self.ticks = 0
+    self.view = 0
+    self.warned = false
+    self.labels()
+  end
+
+  def labels()
+    self.lsoc = self.soc == nil ? "..." : str(self.soc) + "%"
+    self.lkm = self.km == nil ? "--km" : str(self.km) + "km"
+  end
+
+  # Texte zum Ladestatus
+  def status_text()
+    var names = {"NOCHARGING": "AUS", "INITIALIZATION": "START",
+      "CHARGINGACTIVE": "LADEN", "CHARGINGPAUSED": "PAUSE",
+      "CHARGINGENDED": "FERTIG", "CHARGINGERROR": "FEHLER"}
+    return names.find(self.state, "--")
+  end
+
+  def fail(st)
+    self.busy = false
+    self.err = true
+    log("MiniAkku HTTP " + str(st))
+  end
+
+  # Schritt 1: Access Token holen (Refresh Token rotiert dabei)
+  def refresh()
+    var rt = store.get("rt")
+    if self.busy || rt == nil || rt == "" return end
+    self.busy = true
+    http.post("https://customer.bmwgroup.com/gcdm/oauth/token",
+      "grant_type=refresh_token&refresh_token=" + rt + "&client_id=" + store.get("cid"),
+      / b, st -> self.on_token(b, st),
+      {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "cap": 8192})
+  end
+
+  # Schritt 2: Fahrzeugdaten holen
+  def on_token(body, status)
+    if body == nil || status != 200 return self.fail(status) end
+    var r = re.search("\"refresh_token\"\\s*:\\s*\"([^\"]+)\"", body)
+    var a = re.search("\"access_token\"\\s*:\\s*\"([^\"]+)\"", body)
+    if r != nil store.set("rt", r[1]) end
+    if a == nil return self.fail(status) end
+    http.get("https://api-cardata.bmwgroup.com/customers/vehicles/" + store.get("vin") +
+      "/telematicData?containerId=" + store.get("cont"),
+      / b, st -> self.on_data(b, st),
+      {"headers": {"Authorization": "Bearer " + a[1], "x-version": "v1"}, "cap": 4096})
+  end
+
+  def val(data, key)
+    var e = data.find("vehicle." + key)
+    return isinstance(e, map) ? e.find("value") : nil
+  end
+
+  def on_data(body, status)
+    if body == nil || status != 200 return self.fail(status) end
+    var j = json.load(body)
+    var d = isinstance(j, map) ? j.find("telematicData") : nil
+    if !isinstance(d, map) return self.fail(status) end
+
+    var s = num(self.val(d, "drivetrain.batteryManagement.header"))
+    if s == nil s = num(self.val(d, "drivetrain.electricEngine.charging.level")) end
+    if s == nil return self.fail(status) end
+    var r = num(self.val(d, "drivetrain.electricEngine.kombiRemainingElectricRange"))
+    var p = num(self.val(d, "drivetrain.electricEngine.remainingElectricRange"))
+
+    self.busy = false
+    self.err = false
+    self.soc = int(s)
+    self.km = r == nil ? nil : int(r)
+    self.pred = p == nil ? nil : int(p)
+    self.state = self.val(d, "drivetrain.electricEngine.charging.status")
+    self.chg = self.state == "CHARGINGACTIVE"
+    self.labels()
+    store.set("soc", self.soc)
+    store.set("km", self.km)
+
+    if self.soc >= store.get("low") || self.chg
+      self.warned = false
+    elif !self.warned
+      self.warned = true
+      notify({"text": "MINI laden! " + self.lsoc, "textColor": 0xFF2000,
+              "sound": {"rtttl": "m:d=8,o=5,b=140:e,c"}})
+    end
+  end
+
+  def loop()
+    if self.ticks <= 0
+      self.ticks = int(store.get("every")) * 60
+      self.refresh()
+    end
+    self.ticks -= 1
+  end
+
+  def draw()
+    clear()
+    var s = self.soc == nil ? 0 : self.soc
+    var c = s > 50 ? 0x00DD00 : (s >= 20 ? 0xFFAA00 : 0xFF2000)
+    icon("mini", 0, 0)
+    # alle 3 Sekunden naechster Wert, Prognose nur beim Laden
+    # alle 3 Sekunden naechster Wert, Seite 4 nur beim Laden
+    var pages = []
+    if store.get("show_soc") pages.push(self.lsoc) end
+    if store.get("show_km") pages.push(self.lkm) end
+    if store.get("show_stat") pages.push(self.status_text()) end
+    if store.get("show_pred") && self.chg && self.pred != nil
+      pages.push(">" + str(self.pred))
+    end
+    # alles aus (oder nur Prognose ohne Laden): nur Icon und Balken
+    if size(pages) > 0
+      var label = pages[(now_ms() / 3000 + self.view) % size(pages)]
+      text(9 + (width() - 9 - text_ink_width(label)) / 2, 6, label, c)
+    end
+    progress(s, c, 0x202020, 9)
+    if self.err pixel(width() - 1, 0, 0xFF0000) end
+  end
+
+  def on_button(btn)
+    if btn == "select"
+      self.view += 1
+      return true
+    end
+  end
+end
+
+return MiniAkku()
