@@ -1,0 +1,180 @@
+# @name    Fahrzeit
+# @desc    Fahrzeit mit aktueller Verkehrslage (TomTom Routing API)
+# @author  Dmitry Korotkiy (www.dk-ai.de)
+# @version 2.3
+# @icons   auto
+# @config  key    text   "TomTom API Key" maxlen=64
+# @config  start  text   "Start" hint="Strasse 1, Ort" maxlen=120
+# @config  ziel   text   "Ziel" hint="Strasse 2, Ort" maxlen=120
+# @config  z1_ab  text   "Zeitfenster 1 ab (alle 1 min)" default="07:00" maxlen=5
+# @config  z1_min number "Zeitfenster 1 Dauer" default=120 min=0 max=120 unit=min
+# @config  z2_ab  text   "Zeitfenster 2 ab (alle 1 min)" default="16:30" maxlen=5
+# @config  z2_min number "Zeitfenster 2 Dauer" default=120 min=0 max=120 unit=min
+# @config  h_von  number "Aktiv ab (Stunde)" default=6 min=0 max=23
+# @config  h_bis  number "Aktiv bis (Stunde)" default=20 min=0 max=24
+# @config  gelb   number "Gelb ab Verzögerung" default=15 min=1 max=200 unit=%
+# @config  rot    number "Rot ab Verzögerung" default=35 min=1 max=300 unit=%
+
+import string
+
+class Fahrzeit
+  var label, extra, color, level, err, since, busy, age, active, p0, p1
+
+  def init()
+    self.label = "..."
+    self.extra = nil
+    self.color = 0x808080
+    self.level = -1
+    self.err = false
+    self.since = 9999
+    self.busy = false
+    self.p0 = nil
+    self.p1 = nil
+    self.age = 0
+    self.active = true
+  end
+
+  # Minute t liegt in Zeitfenster n (1 oder 2)?
+  def fenster(n, t)
+    var m = re.search("^(\\d+):(\\d+)$", store.get("z" + str(n) + "_ab"))
+    if m == nil return false end
+    var ab = int(m[1]) * 60 + int(m[2])
+    return (t - ab + 1440) % 1440 < min(store.get("z" + str(n) + "_min"), 120)
+  end
+
+  def zeit(sek)
+    var m = (sek + 30) / 60
+    if m < 60 return str(m) + "min" end
+    var r = m % 60
+    return str(m / 60) + ":" + (r < 10 ? "0" : "") + str(r) + "h"
+  end
+
+  def fail()
+    self.err = true
+    # veraltete Werte nicht als aktuell zeigen
+    if self.level < 0 || self.age > 1800
+      self.label = "FEHL"
+      self.extra = nil
+      self.level = -1
+      self.color = 0x808080
+    end
+  end
+
+  # Adresse fuer die URL kodieren
+  def enc(t)
+    var b = bytes().fromstring(t), out = ""
+    for i: 0 .. size(b) - 1
+      out += string.format("%%%02X", b[i])
+    end
+    return out
+  end
+
+  # Antwort der Adresssuche: Koordinaten als "lat,lon" merken
+  def on_geo(n, body, status)
+    self.busy = false
+    var lat = nil, lon = nil
+    if status == 200 && body != nil
+      lat = re.search("\"lat\":\\s*([-0-9.]+)", body)
+      lon = re.search("\"lon\":\\s*([-0-9.]+)", body)
+    end
+    if lat == nil || lon == nil
+      log("Fahrzeit Adresse " + str(n + 1) + " HTTP " + str(status))
+      self.fail()
+      if status == 200 self.label = n == 0 ? "START?" : "ZIEL?" end
+      return
+    end
+    var pos = lat[1] + "," + lon[1]
+    if n == 0 self.p0 = pos else self.p1 = pos end
+    self.refresh()
+  end
+
+  def on_body(body, status)
+    self.busy = false
+    var d = nil, s = nil
+    if status == 200 && body != nil
+      d = re.search("\"travelTimeInSeconds\":\\s*(\\d+)", body)
+      s = re.search("\"noTrafficTravelTimeInSeconds\":\\s*(\\d+)", body)
+    end
+    if d == nil || s == nil
+      log("Fahrzeit Route HTTP " + str(status))
+      self.fail()
+      return
+    end
+    var dur = int(d[1]), normal = int(s[1])
+    var plus = dur > normal ? dur - normal : 0
+    var pct = normal > 0 ? plus * 100 / normal : 0
+    self.level = pct >= store.get("rot") ? 2 : (pct >= store.get("gelb") ? 1 : 0)
+    self.color = self.level == 2 ? 0xFF2000 : (self.level == 1 ? 0xFFAA00 : 0x00DD00)
+    self.label = self.zeit(dur)
+    self.extra = plus >= 60 ? "+" + self.zeit(plus) : nil
+    self.err = false
+    self.age = 0
+  end
+
+  def refresh()
+    if self.busy return end
+    var key = store.get("key"), a = store.get("start"), b = store.get("ziel")
+    if key == "" || a == "" || b == ""
+      self.label = "SETUP"
+      return
+    end
+    self.busy = true
+    # erst einmalig beide Adressen in Koordinaten umwandeln
+    if self.p0 == nil || self.p1 == nil
+      var n = self.p0 == nil ? 0 : 1
+      http.get("https://api.tomtom.com/search/2/geocode/" + self.enc(n == 0 ? a : b) +
+        ".json?limit=1&key=" + key,
+        / body, st -> self.on_geo(n, body, st), {"find": "\"position\"", "keep": 96})
+      return
+    end
+    http.get("https://api.tomtom.com/routing/1/calculateRoute/" + self.p0 + ":" + self.p1 +
+      "/json?traffic=true&travelMode=car&routeRepresentation=summaryOnly&computeTravelTimeFor=all&key=" + key,
+      / body, st -> self.on_body(body, st), {"find": "\"summary\"", "keep": 512})
+  end
+
+  def loop()
+    var h = hour()
+    if h < 0 return end
+    var von = store.get("h_von"), bis = store.get("h_bis")
+    var t = h * 60 + minute()
+    var schnell = self.fenster(1, t) || self.fenster(2, t)
+    var on = schnell || von == bis || (von < bis ? h >= von && h < bis : h >= von || h < bis)
+    if on && !self.active
+      # neues Zeitfenster: alte Werte verwerfen und sofort abfragen
+      var a = self.p0, b = self.p1
+      self.init()
+      self.p0 = a
+      self.p1 = b
+    end
+    self.active = on
+    if !on return end
+    self.age += 1
+    self.since += 1
+    if self.since >= (schnell ? 60 : 120)
+      self.since = 0
+      self.refresh()
+    end
+  end
+
+  def should_show()
+    return self.active
+  end
+
+  def draw()
+    clear()
+    icon("auto", 0, 0)
+    var t = self.extra != nil && (now_ms() / 3000) % 2 == 1 ? self.extra : self.label
+    text(9 + (width() - 9 - text_ink_width(t)) / 2, 6, t, self.color)
+    if self.err pixel(width() - 1, 0, 0xFF0000) end
+  end
+
+  def on_button(btn)
+    # manuell neu laden, hoechstens einmal pro Minute
+    if btn == "select" && self.since > 60
+      self.since = 9999
+      return true
+    end
+  end
+end
+
+return Fahrzeit()
