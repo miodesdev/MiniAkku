@@ -2,7 +2,7 @@
 # @desc    MINI Ladestand und Reichweite direkt aus BMW CarData
 # @author  Dmitry Korotkiy (www.dk-ai.de)
 # @version 3.4
-# @icons   mini
+# @icons   m1n
 # @config  cid     text   "Client ID" maxlen=64
 # @config  rtoken  text   "Refresh Token (aus Setup)" maxlen=1024
 # @config  vin     text   "VIN" maxlen=17
@@ -132,7 +132,7 @@ class MiniAkku
     clear()
     var s = self.soc == nil ? 0 : self.soc
     var c = s > 50 ? 0x00DD00 : (s >= 20 ? 0xFFAA00 : 0xFF2000)
-    icon("mini", 0, 0)
+    icon("m1n", 0, 0)
     # alle 3 Sekunden naechster Wert, Prognose nur beim Laden
     # alle 3 Sekunden naechster Wert, Seite 4 nur beim Laden
     var pages = []
